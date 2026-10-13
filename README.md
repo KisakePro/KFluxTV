@@ -45,6 +45,7 @@
 ### Lecture
 - Lecteur intégré, choix de la **sortie audio**, coupure du son
 - Mode **semi plein écran** (la vidéo remplit la fenêtre) et vrai plein écran
+- Mode **PiP** (image dans l'image) : petite fenêtre toujours au premier plan, par-dessus n'importe quel logiciel, à déplacer et redimensionner librement (position mémorisée)
 - Barre de progression et sauts de 10 s pour les films et épisodes
 - **Qualité réelle** du flux affichée (résolution, images par seconde, débit) : pratique pour vérifier qu'une chaîne « FHD » l'est vraiment
 
@@ -129,6 +130,7 @@ Au premier envoi, Windows peut demander d'autoriser KFluxTV dans le pare-feu : a
 | `M` | Couper le son |
 | `F` | Semi plein écran (la vidéo remplit la fenêtre) |
 | `F11` | Plein écran |
+| `P` | Image dans l'image (PiP) : fenêtre flottante toujours au premier plan |
 | `Échap` | Quitter le plein écran / semi plein écran |
 | `Ctrl+D` | Ajouter / retirer des favoris |
 | `Ctrl+Maj+D` | Debug du flux (graphique sur la vidéo) |
@@ -139,6 +141,8 @@ Au premier envoi, Windows peut demander d'autoriser KFluxTV dans le pare-feu : a
 | `Ctrl+Q` | Quitter |
 
 Double-clic sur la vidéo : semi plein écran.
+
+En PiP : la barre de contrôle (pause, son, volume) n'apparaît qu'au survol. Glisser la vidéo pour la déplacer, tirer un bord pour la redimensionner, molette pour le volume, **clic droit pour changer de chaîne** (précédente / suivante, favoris, toutes les chaînes), `Page préc.` / `Page suiv.` pour la chaîne précédente / suivante, `Espace` pause, `M` son, double-clic ou `↩` pour revenir dans l'application, `Échap` ou `✕` pour fermer le PiP sans arrêter la lecture.
 
 ---
 

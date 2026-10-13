@@ -22,9 +22,9 @@ try:
     import zeroconf
 except Exception:  # Chromecast optionnel
     pychromecast = zeroconf = None
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QThread, QTimer, Signal, QUrl
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QThread, QTimer, Signal, QUrl
 from PySide6.QtGui import (
-    QAction, QActionGroup, QBrush, QColor, QFont, QIcon, QKeySequence, QLinearGradient,
+    QAction, QActionGroup, QBrush, QColor, QCursor, QFont, QIcon, QKeySequence, QLinearGradient,
     QFontMetrics, QPainter, QPalette, QPixmap, QPolygonF,
 )
 from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaMetaData, QMediaPlayer
@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
 )
 
 APP = "KFluxTV"
-VERSION = "0.7.2"
+VERSION = "0.7.3"
 REPO = "KisakePro/KFluxTV"
 _ROAMING = os.getenv("APPDATA", os.path.expanduser("~"))
 DATA_DIR = os.path.join(_ROAMING, "KFluxTV")
@@ -835,6 +835,7 @@ class ElideLabel(QLabel):
 class VideoWidget(QVideoWidget):
     toggleSemi = Signal()
     escape = Signal()
+    togglePip = Signal()
 
     def mouseDoubleClickEvent(self, e):
         if self.isFullScreen():
@@ -851,6 +852,8 @@ class VideoWidget(QVideoWidget):
                 self.escape.emit()
         elif k == Qt.Key_F11:
             self.setFullScreen(not self.isFullScreen())
+        elif k == Qt.Key_P and not self.isFullScreen():
+            self.togglePip.emit()
         elif k == Qt.Key_F:
             if self.isFullScreen():
                 self.setFullScreen(False)
@@ -858,6 +861,291 @@ class VideoWidget(QVideoWidget):
                 self.toggleSemi.emit()
         else:
             super().keyPressEvent(e)
+
+
+class PipVideo(QVideoWidget):
+    """Vidéo de la fenêtre PiP : glisser pour déplacer, double-clic pour revenir, clic droit pour changer de chaîne."""
+    back = Signal()
+    menu = Signal(QPoint)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self.window().windowHandle().startSystemMove()
+        elif e.button() == Qt.RightButton:
+            self.menu.emit(e.globalPosition().toPoint())
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self.back.emit()
+
+
+class PipBar(QWidget):
+    """Barre de contrôle du PiP, posée en surimpression sur le bas de la vidéo (visible au survol)."""
+
+    H = 38
+
+    def __init__(self, pip):
+        super().__init__(pip, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.pip, main = pip, pip.main
+        self.setStyleSheet("QPushButton{background:transparent;border:none;color:#e8e8ee;font-size:14px;"
+                           "padding:2px 6px;} QPushButton:hover{color:#fff;background:rgba(255,255,255,40);"
+                           "border-radius:4px;} QLabel{color:#d0d3de;background:transparent;}")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 4, 6, 4)
+        lay.setSpacing(2)
+        self.b_play = QPushButton("❚❚")
+        self.b_play.setToolTip("Lecture / pause (Espace)")
+        self.b_play.clicked.connect(main.toggle_play)
+        self.b_mute = QPushButton("🔊")
+        self.b_mute.setToolTip("Couper le son (M)")
+        self.b_mute.clicked.connect(lambda: main.act_mute.toggle())
+        self.vol = QSlider(Qt.Horizontal)
+        self.vol.setRange(0, 100)
+        self.vol.setFixedWidth(80)
+        self.vol.setToolTip("Volume (molette)")
+        self.vol.valueChanged.connect(main.vol.setValue)
+        self.lbl = ElideLabel("")
+        self.lbl.setAttribute(Qt.WA_TransparentForMouseEvents)
+        b_menu = QPushButton("☰")
+        b_menu.setToolTip("Changer de chaîne (clic droit sur la vidéo)")
+        b_menu.clicked.connect(lambda: pip.show_menu(b_menu.mapToGlobal(QPoint(0, 0))))
+        b_back = QPushButton("↩")
+        b_back.setToolTip("Revenir dans l'application (double-clic sur la vidéo)")
+        b_back.clicked.connect(main.exit_pip_restore)
+        b_close = QPushButton("✕")
+        b_close.setToolTip("Fermer le PiP (Échap) : la vidéo revient dans la fenêtre principale")
+        b_close.clicked.connect(main.exit_pip)
+        for w in (self.b_play, self.b_mute, self.vol):
+            lay.addWidget(w)
+        lay.addSpacing(6)
+        lay.addWidget(self.lbl, 1)
+        for w in (b_menu, b_back, b_close):
+            lay.addWidget(w)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        g = QLinearGradient(0, 0, 0, self.height())
+        g.setColorAt(0, QColor(0, 0, 0, 120))
+        g.setColorAt(1, QColor(0, 0, 0, 210))
+        p.fillRect(self.rect(), g)
+
+    def place(self):
+        r = self.pip.video.geometry()
+        tl = self.pip.mapToGlobal(QPoint(r.x(), r.bottom() - self.H + 1))
+        self.setGeometry(tl.x(), tl.y(), r.width(), self.H)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self.pip.windowHandle().startSystemMove()
+        elif e.button() == Qt.RightButton:
+            self.pip.show_menu(e.globalPosition().toPoint())
+
+    def wheelEvent(self, e):
+        self.pip.wheelEvent(e)
+
+    def keyPressEvent(self, e):
+        self.pip.keyPressEvent(e)
+
+
+class PipWindow(QWidget):
+    """Image dans l'image : petite fenêtre sans bordure, toujours au premier plan, déplaçable et redimensionnable."""
+
+    EDGE = 4
+
+    def __init__(self, main):
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.main = main
+        self.setWindowTitle(f"{APP} - PiP")
+        self.setMouseTracking(True)
+        self.setMinimumSize(240, 140)
+        self.setStyleSheet("PipWindow{background:#000;}")
+        lay = QVBoxLayout(self)
+        m = self.EDGE
+        lay.setContentsMargins(m, m, m, m)
+        self.video = PipVideo()
+        self.video.setStyleSheet("background:black;")
+        self.video.back.connect(main.exit_pip_restore)
+        self.video.menu.connect(self.show_menu)
+        lay.addWidget(self.video, 1)
+        self.bar = PipBar(self)
+        self.menu_open = False
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.hover = QTimer(self)
+        self.hover.timeout.connect(self.check_hover)
+
+    def refresh(self):
+        b, main = self.bar, self.main
+        b.lbl.setText(main.title.text())
+        b.b_play.setText("❚❚" if main.player.playbackState() == QMediaPlayer.PlayingState else "▶")
+        b.b_mute.setText("🔇" if main.audio.isMuted() else "🔊")
+        if not b.vol.isSliderDown() and b.vol.value() != main.vol.value():
+            b.vol.blockSignals(True)
+            b.vol.setValue(main.vol.value())
+            b.vol.blockSignals(False)
+
+    def check_hover(self):
+        """La barre n'apparaît que lorsque la souris passe sur la fenêtre."""
+        inside = self.frameGeometry().contains(QCursor.pos())
+        want = inside or self.menu_open or self.bar.vol.isSliderDown()
+        if want and not self.bar.isVisible():
+            self.bar.place()
+            self.bar.show()
+        elif not want and self.bar.isVisible():
+            self.bar.hide()
+
+    def open(self):
+        g = load_settings().get("pip_geom")
+        scr = QApplication.primaryScreen().availableGeometry()
+        if g and any(s.availableGeometry().intersects(QRect(*g)) for s in QApplication.screens()):
+            self.setGeometry(*g)
+        else:
+            w, h = 480, 280
+            self.setGeometry(scr.right() - w - 24, scr.bottom() - h - 24, w, h)
+        self.refresh()
+        self.timer.start(500)
+        self.hover.start(150)
+        self.show()
+        self.raise_()
+
+    def close_pip(self):
+        self.timer.stop()
+        self.hover.stop()
+        self.bar.hide()
+        if self.isVisible():
+            g = self.geometry()
+            s = load_settings()
+            s["pip_geom"] = [g.x(), g.y(), g.width(), g.height()]
+            save_settings(s)
+        self.hide()
+
+    # ----- changer de chaîne -----
+    def show_menu(self, pos):
+        main = self.main
+        m = QMenu(self)
+        m.setAttribute(Qt.WA_DeleteOnClose)
+        prev_it, next_it = main.live_neighbours()
+        a = m.addAction("⏮  Chaîne précédente")
+        a.setEnabled(prev_it is not None)
+        a.triggered.connect(lambda: main.play_live_item(prev_it))
+        a = m.addAction("⏭  Chaîne suivante")
+        a.setEnabled(next_it is not None)
+        a.triggered.connect(lambda: main.play_live_item(next_it))
+        m.addSeparator()
+        favs = self.submenu(m, "⭐  Favoris")
+        t = main.fav_tree
+        for i in range(t.topLevelItemCount()):
+            grp = t.topLevelItem(i)
+            chans = [grp.child(j) for j in range(grp.childCount()) if grp.child(j).data(0, KIND) == "ch"]
+            if chans:
+                sub = self.submenu(favs, grp.text(0))
+                for it in chans:
+                    sub.addAction(it.text(0)).triggered.connect(lambda _=False, x=it: main.play_live_item(x))
+        favs.setEnabled(not favs.isEmpty())
+        allm = self.submenu(m, "📺  Toutes les chaînes")
+        tree = main.sec["live"].tree
+        for i in range(tree.topLevelItemCount()):
+            cat = tree.topLevelItem(i)
+            sub = self.submenu(allm, cat.text(0))
+            sub.aboutToShow.connect(lambda s=sub, c=cat: self.fill_cat(s, c))
+        allm.setEnabled(not allm.isEmpty())
+        m.addSeparator()
+        m.addAction("↩  Revenir dans l'application").triggered.connect(main.exit_pip_restore)
+        m.addAction("✕  Fermer le PiP").triggered.connect(main.exit_pip)
+        self.menu_open = True
+        m.aboutToHide.connect(lambda: setattr(self, "menu_open", False))
+        m.popup(pos)
+
+    @staticmethod
+    def submenu(parent, title):
+        sub = QMenu(title, parent)  # parent explicite : sinon PySide détruit le sous-menu trop tôt
+        parent.addMenu(sub)
+        return sub
+
+    def fill_cat(self, sub, cat):
+        if not sub.isEmpty():
+            return
+        for j in range(cat.childCount()):
+            it = cat.child(j)
+            sub.addAction(it.text(0)).triggered.connect(lambda _=False, x=it: self.main.play_live_item(x))
+
+    def contextMenuEvent(self, e):
+        self.show_menu(e.globalPos())
+
+    # ----- déplacement / redimensionnement -----
+    def edges(self, pos):
+        r, m, ed = self.rect(), self.EDGE + 3, Qt.Edges()
+        if pos.x() <= m:
+            ed |= Qt.LeftEdge
+        if pos.x() >= r.width() - m:
+            ed |= Qt.RightEdge
+        if pos.y() <= m:
+            ed |= Qt.TopEdge
+        if pos.y() >= r.height() - m:
+            ed |= Qt.BottomEdge
+        return ed
+
+    def mouseMoveEvent(self, e):
+        ed = self.edges(e.position().toPoint())
+        if ed in (Qt.LeftEdge | Qt.TopEdge, Qt.RightEdge | Qt.BottomEdge):
+            self.setCursor(Qt.SizeFDiagCursor)
+        elif ed in (Qt.RightEdge | Qt.TopEdge, Qt.LeftEdge | Qt.BottomEdge):
+            self.setCursor(Qt.SizeBDiagCursor)
+        elif ed & (Qt.LeftEdge | Qt.RightEdge):
+            self.setCursor(Qt.SizeHorCursor)
+        elif ed & (Qt.TopEdge | Qt.BottomEdge):
+            self.setCursor(Qt.SizeVerCursor)
+        else:
+            self.unsetCursor()
+
+    def mousePressEvent(self, e):
+        if e.button() != Qt.LeftButton:
+            return
+        ed = self.edges(e.position().toPoint())
+        if ed:
+            self.windowHandle().startSystemResize(ed)
+        else:
+            self.windowHandle().startSystemMove()
+
+    def moveEvent(self, e):
+        if self.bar.isVisible():
+            self.bar.place()
+
+    def resizeEvent(self, e):
+        if self.bar.isVisible():
+            QTimer.singleShot(0, self.bar.place)
+
+    def mouseDoubleClickEvent(self, e):
+        self.main.exit_pip_restore()
+
+    def wheelEvent(self, e):
+        v = self.main.vol
+        v.setValue(v.value() + (5 if e.angleDelta().y() > 0 else -5))
+        self.refresh()
+
+    def keyPressEvent(self, e):
+        k = e.key()
+        if k == Qt.Key_Escape:
+            self.main.exit_pip()
+        elif k == Qt.Key_Space:
+            self.main.toggle_play()
+        elif k == Qt.Key_M:
+            self.main.act_mute.toggle()
+        elif k == Qt.Key_P:
+            self.main.exit_pip_restore()
+        elif k in (Qt.Key_PageUp, Qt.Key_Up):
+            self.main.play_live_item(self.main.live_neighbours()[0])
+        elif k in (Qt.Key_PageDown, Qt.Key_Down):
+            self.main.play_live_item(self.main.live_neighbours()[1])
+        else:
+            super().keyPressEvent(e)
+        self.refresh()
+
+    def closeEvent(self, e):
+        e.ignore()
+        self.main.exit_pip()
 
 
 NOWIN = 0x08000000  # CREATE_NO_WINDOW
@@ -1723,6 +2011,7 @@ class Main(QMainWindow):
         self.cast_event.connect(self.on_cast_event)
         self.cast_timer = QTimer(self)
         self.cast_timer.timeout.connect(self.cast_tick)
+        self.filter_done = {}     # dernier texte de recherche appliqué par liste
         self.favs = set()         # favoris : "live:ID", "vod:ID", "series:ID"
         self.fav_groups = []      # groupes de favoris (ordre de création)
         self.fav_group_of = {}    # clé favori -> nom du groupe ("" = non classé)
@@ -1826,6 +2115,7 @@ class Main(QMainWindow):
         self.video.setStyleSheet("background:black;")
         self.video.toggleSemi.connect(self.toggle_semi)
         self.video.escape.connect(self.exit_semi)
+        self.video.togglePip.connect(self.toggle_pip)
         self.audio = QAudioOutput()
         self.player = QMediaPlayer()
         self.player.setAudioOutput(self.audio)
@@ -1867,6 +2157,10 @@ class Main(QMainWindow):
         b_fs = QPushButton("⤢  Plein")
         b_fs.setToolTip("Plein écran (F11)")
         b_fs.clicked.connect(lambda: self.video.setFullScreen(True))
+        b_pip = QPushButton("⧉  PiP")
+        b_pip.setToolTip("Image dans l'image : petite fenêtre toujours au premier plan, déplaçable (P)")
+        b_pip.clicked.connect(self.toggle_pip)
+        self.pip = None
 
         self.barw = QWidget()
         bl = QVBoxLayout(self.barw)
@@ -1918,6 +2212,7 @@ class Main(QMainWindow):
         self.b_cast = QPushButton("📡  Diffusion")
         self.b_cast.setMenu(self.cast_menu)
         r2.addWidget(self.b_cast)
+        r2.addWidget(b_pip)
         r2.addWidget(b_semi)
         r2.addWidget(b_fs)
         bl.addLayout(r1)
@@ -2116,6 +2411,7 @@ class Main(QMainWindow):
         self.act_semi = self.act(m, "Mode semi plein écran", self.toggle_semi, "F", checkable=True)
         self.act(m, "Plein écran", lambda: self.video.setFullScreen(True), "F11")
         self.act(m, "Quitter le semi plein écran", self.exit_semi, "Esc")
+        self.act_pip = self.act(m, "Image dans l'image (PiP)", self.toggle_pip, "P", checkable=True)
         m.addSeparator()
         self.act_debug = self.act(m, "Debug du flux (graphique sur la vidéo)", self.toggle_debug, "Ctrl+Shift+D",
                                   checkable=True)
@@ -2171,6 +2467,40 @@ class Main(QMainWindow):
         for w in (self.left, self.barw, self.menuBar(), self.statusBar()):
             w.setVisible(v)
         self.act_semi.setChecked(self.semi)
+
+    # ---------- image dans l'image ----------
+    def toggle_pip(self):
+        if self.pip and self.pip.isVisible():
+            self.exit_pip_restore()
+        else:
+            self.enter_pip()
+
+    def enter_pip(self):
+        if self.cast:
+            self.statusBar().showMessage("PiP indisponible pendant la diffusion sur la TV.")
+            self.act_pip.setChecked(False)
+            return
+        if self.video.isFullScreen():
+            self.video.setFullScreen(False)
+        if not self.pip:
+            self.pip = PipWindow(self)
+        self.player.setVideoOutput(self.pip.video)
+        self.pip.open()
+        self.act_pip.setChecked(True)
+
+    def exit_pip(self):
+        if not (self.pip and self.pip.isVisible()):
+            return
+        self.player.setVideoOutput(self.video)
+        self.pip.close_pip()
+        self.act_pip.setChecked(False)
+
+    def exit_pip_restore(self):
+        self.exit_pip()
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
 
     # ---------- comptes ----------
     def auto_start(self):
@@ -2339,6 +2669,14 @@ class Main(QMainWindow):
         show = self.act_show.isChecked()
         pre = sec.pre
         tree = sec.tree
+        # garder l'état développé / réduit, la sélection et le défilement d'une reconstruction à l'autre
+        opened = {tree.topLevelItem(i).data(0, KEY) for i in range(tree.topLevelItemCount())
+                  if tree.topLevelItem(i).isExpanded()}
+        cur = tree.currentItem()
+        cur_key = (cur.data(0, KIND), cur.data(0, KEY)) if cur else None
+        scroll = tree.verticalScrollBar().value()
+        if not tree.topLevelItemCount():
+            self.filter_done.pop(id(tree), None)  # 1er remplissage : la recherche en cours développe les résultats
         tree.setUpdatesEnabled(False)
         tree.clear()
         cats = [(str(c.get("category_id")), c.get("category_name", "?")) for c in sec.cats]
@@ -2369,9 +2707,14 @@ class Main(QMainWindow):
                 it = self.new_item(top, sec, s)
                 if cat_hidden or (pre + str(s.get(sec.id))) in self.hh:
                     it.setForeground(0, grey)
+                if cur_key and (it.data(0, KIND), it.data(0, KEY)) == cur_key:
+                    tree.setCurrentItem(it)
                 nitem += 1
+            if cid in opened:
+                top.setExpanded(True)
         sec.stats = (ncat, nitem, nhid)
         tree.setUpdatesEnabled(True)
+        QTimer.singleShot(0, lambda: tree.verticalScrollBar().setValue(scroll))
 
     def update_count(self):
         sec = self.cur_sec()
@@ -2387,6 +2730,10 @@ class Main(QMainWindow):
     def filter(self):
         t = self.search.text().lower().strip()
         tree = self.cur_tree()
+        # la recherche ne développe les catégories trouvées que lorsque le texte change,
+        # pas à chaque reconstruction de la liste (sinon « Tout réduire » et masquer sont annulés)
+        expand = t != self.filter_done.get(id(tree))
+        self.filter_done[id(tree)] = t
         for i in range(tree.topLevelItemCount()):
             cat = tree.topLevelItem(i)
             vis = 0
@@ -2396,7 +2743,7 @@ class Main(QMainWindow):
                 c.setHidden(not show)
                 vis += show
             cat.setHidden(bool(t) and vis == 0)
-            if t and vis:
+            if t and vis and expand:
                 cat.setExpanded(True)
 
     # ---------- séries (chargement à la demande) ----------
@@ -2876,6 +3223,7 @@ class Main(QMainWindow):
         self.run_job(work, ok, lambda m: self.statusBar().showMessage("Erreur de recherche : " + m))
 
     def cast_connect(self, info):
+        self.exit_pip()
         self.statusBar().showMessage(f"Connexion à {info.friendly_name}…")
 
         def work():
@@ -3120,6 +3468,8 @@ class Main(QMainWindow):
             self.on_dur(0)
 
     def closeEvent(self, e):
+        if self.pip:
+            self.pip.close_pip()
         self.relay.stop_all()
         if self.cast:
             try:
@@ -3140,8 +3490,10 @@ class Main(QMainWindow):
         if kind == "series":
             item.setExpanded(not item.isExpanded())
             return
+        self.cur_live = None
         if kind == "ch":
             sid = item.data(0, KEY)
+            self.cur_live = (str(sid), str(d.get("category_id")))
             urls = [f"{base}/live/{cred}/{sid}.m3u8", f"{base}/live/{cred}/{sid}.ts"]
             name = item.text(0)
         elif kind == "movie":
@@ -3165,6 +3517,31 @@ class Main(QMainWindow):
             self.fetch_epg(item.data(0, KEY), self.title.text())
         self.cands, self.cand_i = urls, 0
         self.start()
+
+    def live_neighbours(self):
+        """Chaînes précédente / suivante de la catégorie en cours (onglet Direct)."""
+        cur = getattr(self, "cur_live", None)
+        if not cur:
+            return None, None
+        tree = self.sec["live"].tree
+        for i in range(tree.topLevelItemCount()):
+            cat = tree.topLevelItem(i)
+            if cat.data(0, KEY) not in (cur[1], "none"):
+                continue
+            kids = [cat.child(j) for j in range(cat.childCount())]
+            for j, it in enumerate(kids):
+                if it.data(0, KEY) == cur[0]:
+                    return (kids[j - 1] if j > 0 else None), (kids[j + 1] if j + 1 < len(kids) else None)
+        return None, None
+
+    def play_live_item(self, it):
+        if it is None:
+            return
+        try:
+            it.treeWidget().setCurrentItem(it)
+            self.play_item(it)
+        except RuntimeError:  # liste rechargée entre-temps
+            pass
 
     def refresh_title(self):
         """Nom de la chaîne + programme en cours (mis à jour quand le programme change)."""
