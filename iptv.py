@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
 )
 
 APP = "KFluxTV"
-VERSION = "0.7.3"
+VERSION = "0.7.4"
 REPO = "KisakePro/KFluxTV"
 _ROAMING = os.getenv("APPDATA", os.path.expanduser("~"))
 DATA_DIR = os.path.join(_ROAMING, "KFluxTV")
@@ -1149,6 +1149,18 @@ class PipWindow(QWidget):
 
 
 NOWIN = 0x08000000  # CREATE_NO_WINDOW
+
+
+def keep_awake(on):
+    """Empêche (ou ré-autorise) la mise en veille de l'écran et du PC.
+    Utilisé pendant la diffusion : le PC relaie le flux, s'il s'endort la TV coupe."""
+    try:
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED, ES_DISPLAY_REQUIRED = 0x80000000, 0x00000001, 0x00000002
+        flags = ES_CONTINUOUS | (ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED if on else 0)
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
 
 
 def ffmpeg_exe():
@@ -3245,6 +3257,7 @@ class Main(QMainWindow):
             self.release_player()
             self.end_timeshift(keep_rec=True)  # l'enregistrement reste la seule connexion et alimente la TV
             self.cast = c
+            keep_awake(True)  # pas de veille pendant la diffusion
             c.media_controller.register_status_listener(CastListener(self.cast_event))
             try:
                 c.set_volume(self.vol.value() / 100)
@@ -3278,6 +3291,7 @@ class Main(QMainWindow):
     def cast_disconnect(self):
         c, self.cast = self.cast, None
         self.cast_timer.stop()
+        keep_awake(False)
         self.relay.stop_all()  # libère les connexions du fournisseur utilisées par la TV
         if c is not None:
             self.cast_release(c)
@@ -3468,6 +3482,7 @@ class Main(QMainWindow):
             self.on_dur(0)
 
     def closeEvent(self, e):
+        keep_awake(False)
         if self.pip:
             self.pip.close_pip()
         self.relay.stop_all()
