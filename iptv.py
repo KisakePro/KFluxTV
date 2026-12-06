@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
 )
 
 APP = "KFluxTV"
-VERSION = "0.7.4"
+VERSION = "0.7.5"
 REPO = "KisakePro/KFluxTV"
 _ROAMING = os.getenv("APPDATA", os.path.expanduser("~"))
 DATA_DIR = os.path.join(_ROAMING, "KFluxTV")
@@ -683,6 +683,16 @@ class DebugOverlay(QWidget):
         self.update()
 
     def diagnosis(self):
+        txt, col = self.diagnosis_flux()
+        c = self.hist[-1].get("content") if self.hist else None
+        if c is not None and c < 0.92:
+            return f"⚠ Source trouée : {c * 100:.0f} % des images livrées, essaie une autre version", QColor("#ff4d4d")
+        j = self.hist[-1].get("jumps") if self.hist else 0
+        if j:
+            txt += f"  ·  {j} saut{'s' if j > 1 else ''} recollé{'s' if j > 1 else ''}"
+        return txt, col
+
+    def diagnosis_flux(self):
         h = list(self.hist)[-60:]
         if not h:
             return "", QColor("#8b90a0")
@@ -1320,6 +1330,106 @@ class SourceDown(RuntimeError):
     """Le fournisseur n'envoie rien (connexion refusée ou coupée)."""
 
 
+class TsFixer:
+    """Recolle les sauts d'horloge d'un flux MPEG-TS (PCR, PTS, DTS réécrits à la volée).
+
+    Certains fournisseurs perdent régulièrement un morceau de la source (~4 s) : l'horloge du flux saute
+    d'autant alors que les images arrivent en continu. Le lecteur du PC respecte l'horloge et reste figé
+    pendant tout le saut ; on retire donc chaque saut pour que la lecture enchaîne (comme sur une TV).
+    Un saut est enregistré une seule fois (« événement ») et appliqué à tous les flux audio / vidéo / PCR
+    au moment où chacun l'atteint : la synchro image / son est conservée."""
+
+    GAP = 45000             # 0,5 s (horloge 90 kHz) : au-delà, c'est un saut et non l'écart normal
+    WRAP = 1 << 33
+    STREAM_IDS = set(range(0xC0, 0xF0)) | {0xBD}   # audio, vidéo, privé (AC-3, E-AC-3…)
+
+    def __init__(self):
+        self.cum = [0]      # décalage cumulé après chaque saut (horloge 90 kHz)
+        self.keys = {}      # pid -> [dernière valeur brute, dernière valeur corrigée, n° d'événement, pas, vu]
+        self.master = None  # pid de référence (la vidéo) : lui seul enregistre les sauts
+        self.jumps = 0
+
+    def unwrap(self, d):
+        return (d + (self.WRAP >> 1)) % self.WRAP - (self.WRAP >> 1)
+
+    def align(self, raw, ref):
+        """N° d'événement qui place `raw` au plus près de la référence (l'audio suit la vidéo à < 1 s près)."""
+        return min(range(len(self.cum)), key=lambda k: abs(self.unwrap(raw - self.cum[k] - ref)))
+
+    def correct(self, pid, raw, video):
+        if self.master is None and video:
+            self.master = pid
+        st = self.keys.get(pid)
+        m = self.keys.get(self.master) if pid != self.master else None
+        if st is None:
+            e = self.align(raw, m[1]) if m else len(self.cum) - 1
+            self.keys[pid] = [raw, raw - self.cum[e], e, 1800, len(self.cum)]
+            return (raw - self.cum[e]) % self.WRAP
+        last_raw, last_corr, e, step, seen = st
+        d = self.unwrap(raw - last_raw)
+        if pid == self.master or m is None:
+            if abs(d) > self.GAP:
+                if pid == self.master:   # nouveau saut : on le retire de l'horloge
+                    self.cum.append(self.cum[e] + d - step)
+                    self.jumps += 1
+                e = len(self.cum) - 1
+            elif d > 0:
+                st[3] = d
+        elif abs(d) > self.GAP or seen != len(self.cum):
+            e = self.align(raw, m[1])  # saut, ou nouveau saut côté vidéo : on se recale sur elle
+            st[4] = len(self.cum)
+        elif d > 0:
+            st[3] = d
+        corr = raw - self.cum[e]
+        corr = last_corr + self.unwrap(corr - last_corr)
+        st[0], st[1], st[2] = raw, corr, e
+        return corr % self.WRAP
+
+    @staticmethod
+    def get_ts(b, p):
+        return (((b[p] >> 1) & 7) << 30) | (b[p + 1] << 22) | ((b[p + 2] >> 1) << 15) | (b[p + 3] << 7) | (b[p + 4] >> 1)
+
+    @staticmethod
+    def put_ts(b, p, v):
+        b[p] = (b[p] & 0xF0) | (((v >> 30) & 7) << 1) | 1
+        b[p + 1] = (v >> 22) & 0xFF
+        b[p + 2] = (((v >> 15) & 0x7F) << 1) | 1
+        b[p + 3] = (v >> 7) & 0xFF
+        b[p + 4] = ((v & 0x7F) << 1) | 1
+
+    def fix(self, data):
+        """data : paquets de 188 octets alignés. Renvoie les paquets corrigés."""
+        b = bytearray(data)
+        for off in range(0, len(b) - 187, 188):
+            if b[off] != 0x47:
+                continue
+            pid = ((b[off + 1] & 0x1F) << 8) | b[off + 2]
+            afc = (b[off + 3] >> 4) & 3
+            p, q = off + 4, None
+            if afc & 2:
+                if b[p] >= 7 and b[p + 1] & 0x10:
+                    q = p + 2   # PCR : corrigé APRÈS l'en-tête vidéo du même paquet (il porte souvent le saut)
+                p += 1 + b[p]
+            if afc & 1 and b[off + 1] & 0x40 and p + 19 <= off + 188 and not b[p] and not b[p + 1]                     and b[p + 2] == 1 and b[p + 3] in self.STREAM_IDS and b[p + 7] & 0x80:
+                video = b[p + 3] >= 0xE0
+                pts = self.get_ts(b, p + 9)
+                if b[p + 7] & 0x40:
+                    dts = self.get_ts(b, p + 14)
+                    nd = self.correct(pid, dts, video)
+                    shift = dts - nd
+                    self.put_ts(b, p + 14, nd)
+                else:
+                    shift = pts - self.correct(pid, pts, video)
+                self.put_ts(b, p + 9, (pts - shift) % self.WRAP)
+            if q is not None:
+                base = (b[q] << 25) | (b[q + 1] << 17) | (b[q + 2] << 9) | (b[q + 3] << 1) | (b[q + 4] >> 7)
+                k = self.keys.get(pid) or self.keys.get(self.master)
+                nb = (base - self.cum[k[2] if k else -1]) % self.WRAP  # le PCR suit la vidéo du même pid
+                b[q], b[q + 1], b[q + 2], b[q + 3] = (nb >> 25) & 0xFF, (nb >> 17) & 0xFF, (nb >> 9) & 0xFF, (nb >> 1) & 0xFF
+                b[q + 4] = ((nb & 1) << 7) | (b[q + 4] & 0x7F)
+        return bytes(b)
+
+
 class RecSession:
     """Un enregistrement en cours d'un flux du fournisseur."""
 
@@ -1334,6 +1444,8 @@ class RecSession:
         self.connects = 0
         self.reconnects = 0
         self.served_ms = None   # position (dans l'enregistrement) déjà envoyée au lecteur / à ffmpeg
+        self.fixer = TsFixer()  # mesure l'horloge recollée (sauts du fournisseur retirés)
+        self.prog = deque(maxlen=200)  # (instant, durée totale enregistrée) : part d'images livrées (debug)
 
 
 class Relay:
@@ -1350,6 +1462,7 @@ class Relay:
         self.tx = deque(maxlen=6000)  # (instant, octets) envoyés à la TV
         self.tv_delay = 20.0          # retard (s) tenu par la TV sur la fin de la liste HLS
         self.hls_seen = {}            # n° de segment -> durée : durée totale produite (debug)
+        self.direct_fixer = None      # correcteur de la lecture directe en cours (debug)
 
     def ffmpeg_cmd(self, url, v, h, a, outdir):
         # pas de cadence imposée : ffmpeg suit l'enregistrement au plus près et la réserve est tenue par la TV
@@ -1427,33 +1540,38 @@ class Relay:
                         buf, synced = buf[o:], True
                     k = len(buf) // 188 * 188
                     data, buf = buf[:k], buf[k:]
+                    # les morceaux restent tels quels (la TV reçoit le flux d'origine) ; leur durée est mesurée
+                    # sur l'horloge recollée, celle que voit le lecteur du PC (c.ts?fix=1)
+                    fx = sess.fixer.fix(data)
                     pcr = None
-                    for off in range(0, k, 188):  # horloge du flux (PCR) : durée exacte de chaque morceau
-                        if data[off + 3] & 0x20 and data[off + 4] >= 7 and data[off + 5] & 0x10:
-                            pid = ((data[off + 1] & 0x1F) << 8) | data[off + 2]
+                    for off in range(k - 188, -1, -188):  # dernier PCR du bloc : horloge du flux
+                        if fx[off + 3] & 0x20 and fx[off + 4] >= 7 and fx[off + 5] & 0x10:
+                            pid = ((fx[off + 1] & 0x1F) << 8) | fx[off + 2]
                             if pcr_pid is None:
                                 pcr_pid = pid
                             if pid == pcr_pid:
-                                x = data[off + 6:off + 11]
+                                x = fx[off + 6:off + 11]
                                 pcr = ((x[0] << 25) | (x[1] << 17) | (x[2] << 9) | (x[3] << 1) | (x[4] >> 7)) / 90.0
                                 break
                     now = time.time()
-                    if fh is not None:
-                        span = (pcr - t0) if (pcr is not None and t0 is not None) else (now - w0) * 1000
-                        if span >= 2000 or span < 0:
-                            if not (0 < span < 20000):
-                                span = (now - w0) * 1000
-                            fh.close()
-                            files.append((span / 1000.0, name))
-                            fh = None
                     if fh is None:
                         name = f"r{n:06d}.ts"
                         n += 1
                         fh = open(os.path.join(sess.dir, name), "wb")
-                        t0, w0 = pcr, now
-                    elif t0 is None and pcr is not None:
-                        t0 = pcr
+                        w0 = now  # t0 : PCR de fin du morceau précédent (continuité)
                     fh.write(data)
+                    if t0 is None:
+                        t0 = pcr
+                    # durée d'un morceau = progression de l'horloge du flux, jamais le temps écoulé : après un
+                    # silence du fournisseur, le temps écoulé gonflait la réserve affichée (lecteur en fait au ras)
+                    span = (pcr - t0) if (pcr is not None and t0 is not None) else None
+                    if span is not None and not (-1000 < span < 20000):
+                        span, t0 = None, pcr  # horloge qui saute (rebouclage, nouvelle source) : on se recale
+                    if (span is not None and span >= 2000) or (t0 is None and now - w0 >= 2):
+                        fh.close()
+                        files.append(((span if span is not None else (now - w0) * 1000) / 1000.0, name))
+                        sess.prog.append((now, sum(d for d, _ in files[-1:]) + (sess.prog[-1][1] if sess.prog else 0)))
+                        fh, t0 = None, pcr
             except requests.HTTPError as e:
                 sess.err = f"le fournisseur refuse la connexion (HTTP {e.response.status_code})"
             except Exception as e:
@@ -1556,6 +1674,7 @@ class Relay:
             def serve_rec(self, sess, q, head):
                 """Flux MPEG-TS continu : les morceaux enregistrés mis bout à bout (comme un flux direct)."""
                 idx = int(q.get("s", ["0"])[0])
+                fixer = TsFixer() if "fix" in q else None  # lecteur du PC : sauts d'horloge recollés
                 self.send_response(200)
                 self.cors()
                 self.send_header("Content-Type", "video/mp2t")
@@ -1571,15 +1690,31 @@ class Relay:
                     try:
                         with open(os.path.join(sess.dir, files[idx][1]), "rb") as fh:
                             while True:
-                                b = fh.read(262144)
+                                b = fh.read(188 * 1394)  # multiple de 188 : paquets entiers
                                 if not b:
                                     break
-                                self.wfile.write(b)
+                                self.wfile.write(fixer.fix(b) if fixer else b)
                     except FileNotFoundError:
                         pass  # morceau supprimé (hors fenêtre) : on passe au suivant
                     cum += files[idx][0] * 1000
                     sess.served_ms = cum
                     idx += 1
+
+            def copy_fixed(self, first, it):
+                """Flux direct recopié paquet par paquet avec les sauts d'horloge recollés."""
+                fixer, buf, synced = TsFixer(), first, False
+                relay.direct_fixer = fixer
+                for chunk in it:
+                    buf += chunk
+                    if not synced:
+                        o = next((i for i in range(min(188, len(buf) - 376))
+                                  if buf[i] == 0x47 and buf[i + 188] == 0x47 and buf[i + 376] == 0x47), None)
+                        if o is None:
+                            continue
+                        buf, synced = buf[o:], True
+                    k = len(buf) // 188 * 188
+                    self.wfile.write(fixer.fix(buf[:k]))
+                    buf = buf[k:]
 
             def serve_hls(self, name, head, q):
                 f = os.path.join(relay.hls_dir or "", os.path.basename(name))
@@ -1679,6 +1814,8 @@ class Relay:
                     self.end_headers()
                     if head:
                         return
+                    if "fix" in q and r.status_code == 200:
+                        return self.copy_fixed(first, it)
                     self.wfile.write(first)
                     for chunk in it:
                         self.wfile.write(chunk)
@@ -1727,6 +1864,11 @@ class Relay:
             else:
                 out.append(self.wrap(urljoin(base, t), host))
         return "\n".join(out) + "\n"
+
+    def fixed_url(self, url):
+        """Lecture directe sur le PC via le relais local, qui recolle les sauts d'horloge du flux."""
+        self.start()
+        return f"http://127.0.0.1:{self.port}/r?fix=1&u={quote(url, safe='')}"
 
     def transcode_url(self, url, remote_host, plan):
         self.start_lan()
@@ -2292,6 +2434,14 @@ class Main(QMainWindow):
                  target=max(16, self.ts_margin / 1000) if self.cast else self.ts_margin / 1000,
                  quality=self.cast_quality if self.cast else self.q_info.text(),
                  mode="TV" if self.cast else ("Replay" if self.ts_active else ("Direct" if self.cands else "—")))
+        fx = sess.fixer if sess is not None else (self.relay.direct_fixer if self.cands else None)
+        d["jumps"] = fx.jumps if fx else 0
+        d["content"] = None
+        if sess is not None and len(sess.prog) >= 2:
+            old = [x for x in sess.prog if x[0] <= now - 60] or [sess.prog[0]]
+            (t1, c1), (t2, c2) = old[-1], sess.prog[-1]
+            if t2 - t1 >= 30:
+                d["content"] = (c2 - c1) / (t2 - t1)  # secondes d'image reçues par seconde
         if sess is not None:
             smp = [x for x in list(sess.samples) if x[0] > now - 120]
             d["rate"] = sum(n for t, n in smp if t > now - 1) * 8 / 1e6
@@ -3623,7 +3773,7 @@ class Main(QMainWindow):
         cands = self.cands
         if "/live/" in cands[0]:  # le flux .ts brut est bien plus régulier que la playlist .m3u8
             ts = cands[0][:-5] + ".ts" if cands[0].endswith(".m3u8") else cands[0]
-            cands = [ts, ts[:-3] + ".m3u8"]
+            cands = [self.relay.fixed_url(ts), ts, ts[:-3] + ".m3u8"]
         self.local_cands = cands
         self.player.setSource(QUrl())  # même adresse qu'avant (nouvel essai) : on force le rechargement
         self.player.setSource(QUrl(cands[min(self.cand_i, len(cands) - 1)]))
@@ -3707,7 +3857,7 @@ class Main(QMainWindow):
             t += d
         self.ts_base = base
         self.ts_last = ms
-        self.player.setSource(QUrl(f"{self.ts_url}/c.ts?s={idx}"))
+        self.player.setSource(QUrl(f"{self.ts_url}/c.ts?s={idx}&fix=1"))
         self.player.play()
 
     def ts_bounds(self):
@@ -3794,7 +3944,7 @@ class Main(QMainWindow):
             self.cand_i = 0
             self.statusBar().showMessage("Direct différé indisponible, lecture directe…")
             return self.start()
-        if self.direct_retries < 4 and self.local_cands and "/live/" in self.local_cands[0]:
+        if self.direct_retries < 4 and self.local_cands and "/live/" in self.cands[0]:
             # le fournisseur garde souvent l'ancienne connexion quelques secondes (zapping, bascule
             # replay / direct) : on réessaie la même adresse avant de passer à la suivante
             self.direct_retries += 1

@@ -168,6 +168,9 @@ Ton abonnement n'autorise qu'un nombre limité de connexions simultanées et ell
 **L'image saccade**
 Les fournisseurs envoient souvent les images par à-coups. Ouvre le **Debug du flux** (`Ctrl+Maj+D`) : il indique si les arrêts viennent du fournisseur ou de la télé / du Wi-Fi. Garde le **Replay** activé et augmente le *retard volontaire sur le direct* dans les Options (30 s par exemple).
 
+**L'image se fige quelques secondes, régulièrement, sur une seule chaîne**
+Certaines sources du fournisseur ont des trous : des morceaux de quelques secondes manquent et l'horloge du flux saute. KFluxTV recolle ces sauts pour que l'image ne reste plus figée, mais il ne peut pas inventer les images absentes. Le **Debug du flux** (`Ctrl+Maj+D`) indique la part d'images réellement livrées (« Source trouée : 75 % des images livrées ») : dans ce cas, essaie une autre version de la chaîne (HD, SD…).
+
 **Une chaîne « FHD » paraît floue**
 Regarde la qualité affichée sous le lecteur : certains fournisseurs nomment « FHD » des chaînes envoyées en 720p à faible débit. L'application ne peut pas faire mieux que la source ; essaie une autre version de la chaîne (HD, 4K…).
 
